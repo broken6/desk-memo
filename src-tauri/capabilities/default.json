@@ -1,0 +1,18 @@
+{
+  "$schema": "../gen/schemas/capabilities-schema.json",
+  "identifier": "default",
+  "description": "Desk Memo 主窗口所需的 Tauri 核心及插件权限集合",
+  "windows": ["main"],
+  "permissions": [
+    "core:default",
+    "core:window:allow-hide",
+    "core:window:allow-show",
+    "core:window:allow-set-focus",
+    "core:window:allow-unminimize",
+    "core:window:allow-start-dragging",
+    "notification:default",
+    "notification:allow-show",
+    "global-shortcut:default",
+    "autostart:default"
+  ]
+}
