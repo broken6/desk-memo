@@ -107,7 +107,7 @@ pub fn init<R: Runtime>() -> TauriPlugin<R> {
         .setup(|app, _| {
             let handle = app.app_handle().clone();
             let fired: FiredSet = Arc::new(Mutex::new(HashSet::new()));
-            let last_day = LastDay(Mutex::new(local_day_number(chrono::Utc::now().timestamp_millis())));
+            let last_day = LastDay(Mutex::new(i32::MIN));
             app.manage(fired);
             app.manage(last_day);
             tauri::async_runtime::spawn(async move {
@@ -276,44 +276,29 @@ fn check_once<R: Runtime>(app: &AppHandle<R>) {
     };
 
     // AppState is the single source of truth: read from memory, never from disk.
-    let state = match app.try_state::<crate::commands::AppState>() {
+    let state = match app.try_state::<crate::state::AppState>() {
         Some(s) => s,
         None => return,
     };
 
-    // Cross-day rollover: archive yesterday's completed tasks while running.
+    // Retry failed archives on the next tick instead of advancing the day.
     if let Some(last_day) = app.try_state::<LastDay>() {
-        let changed = match last_day.0.lock() {
-            Ok(mut guard) => {
-                let changed = *guard != today;
-                *guard = today;
-                changed
-            }
-            Err(_) => false,
-        };
-        if changed {
-            // Lock AppState once, archive in-memory, persist, then release before any emit.
-            let archived = match state.0.lock() {
-                Ok(mut guard) => {
-                    let n = crate::storage::archive_completed_before_today(&mut guard, now);
-                    if n > 0 {
-                        let _ = crate::storage::save(&guard);
+        if let Ok(mut last) = last_day.0.lock() {
+            if *last != today {
+                match state.update(|data| crate::storage::archive_completed_before_today(data, now)) {
+                    Ok(count) => {
+                        *last = today;
+                        if count > 0 {
+                            let _ = app.emit("memo://data-changed", ());
+                        }
                     }
-                    n
+                    Err(error) => eprintln!("Could not archive completed tasks: {error}"),
                 }
-                Err(_) => 0,
-            };
-            if archived > 0 {
-                let _ = app.emit("memo://archive-updated", ());
             }
         }
     }
 
-    // Take a snapshot of due reminders under a short lock, then release before notifying.
-    let due = match state.0.lock() {
-        Ok(guard) => due_reminders(&guard, now, &fired),
-        Err(_) => Vec::new(),
-    };
+    let due = state.snapshot().map(|snapshot| due_reminders(&snapshot.data, now, &fired)).unwrap_or_default();
     for reminder in due {
         use tauri_plugin_notification::NotificationExt;
         let _ = app

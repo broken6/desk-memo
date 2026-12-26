@@ -1,6 +1,6 @@
 import { useState } from "react";
 import type { Settings } from "../types/todo";
-import { exportBackup, setAutostart, togglePinMode } from "../utils/storage";
+import { exportBackup, setAutostart } from "../utils/storage";
 
 interface Props {
   settings: Settings;
@@ -8,9 +8,10 @@ interface Props {
   onChange: (patch: Partial<Settings>) => void;
   onClose: () => void;
   onToggleLock: () => void;
+  onTogglePin: () => void;
 }
 
-export function SettingsModal({ settings, pinned, onChange, onClose, onToggleLock }: Props) {
+export function SettingsModal({ settings, pinned, onChange, onClose, onToggleLock, onTogglePin }: Props) {
   const [message, setMessage] = useState("");
 
   async function doExport(format: "json" | "markdown") {
@@ -58,10 +59,7 @@ export function SettingsModal({ settings, pinned, onChange, onClose, onToggleLoc
             <span>贴合桌面 / 置顶</span>
             <button
               className="small-btn"
-              onClick={async () => {
-                await togglePinMode();
-                onChange({ desktopEmbedded: !settings.desktopEmbedded });
-              }}
+              onClick={onTogglePin}
             >
               {pinned ? "当前置顶 · 点击贴桌面" : "当前贴桌面 · 点击置顶"}
             </button>
@@ -74,7 +72,6 @@ export function SettingsModal({ settings, pinned, onChange, onClose, onToggleLoc
               checked={settings.autostart}
               onChange={async (e) => {
                 const enabled = e.target.checked;
-                onChange({ autostart: enabled });
                 try {
                   await setAutostart(enabled);
                 } catch (err) {

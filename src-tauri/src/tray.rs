@@ -1,6 +1,6 @@
 //! System tray icon and menu events.
 
-use crate::{commands, storage, window_win32};
+use crate::{commands, state::AppState, window_win32};
 use tauri::{
     menu::{Menu, MenuItem, PredefinedMenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
@@ -43,11 +43,18 @@ pub fn setup(app: &AppHandle) -> tauri::Result<()> {
                     }
                 }
             }
-            "toggle_pin" => {
-                let _ = commands::toggle_pin_mode(app.clone());
-            }
-            "toggle_lock" => {
-                let _ = commands::toggle_lock_internal(app.clone());
+            "toggle_pin" | "toggle_lock" => {
+                if let Some(state) = app.try_state::<AppState>() {
+                    let result = if event.id.as_ref() == "toggle_pin" {
+                        commands::toggle_pin_mode(app.clone(), state)
+                    } else {
+                        commands::toggle_lock_internal(app.clone(), state)
+                    };
+                    if let Err(error) = result {
+                        eprintln!("Could not save window setting: {error}");
+                        let _ = app.emit("memo://save-failed", error);
+                    }
+                }
             }
             "settings" => {
                 if let Some(win) = main_window(app) {
@@ -56,12 +63,6 @@ pub fn setup(app: &AppHandle) -> tauri::Result<()> {
                 }
             }
             "quit" => {
-                // Persist the in-memory AppState (single source of truth) before exiting.
-                if let Some(state) = app.try_state::<commands::AppState>() {
-                    if let Ok(guard) = state.0.lock() {
-                        let _ = storage::save(&guard);
-                    }
-                }
                 app.exit(0);
             }
             _ => {}

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { HistoryModal } from "./components/HistoryModal";
 import { QuickInput } from "./components/QuickInput";
@@ -9,7 +9,6 @@ import {
   createTodo,
   EMPTY_DATA,
   sortTodos,
-  type AppData,
   type Settings,
   type TimeRange,
   type Todo,
@@ -21,37 +20,46 @@ import {
   toggleLock as invokeToggleLock,
   togglePinMode,
 } from "./utils/storage";
+import { SaveQueue, type Edit } from "./utils/saveQueue";
 
 function usePersistentData() {
-  const [data, setData] = useState<AppData>(EMPTY_DATA);
+  const [view, setView] = useState({ data: EMPTY_DATA, pending: 0, error: null as string | null });
   const [ready, setReady] = useState(false);
-  const dataRef = useRef(data);
-  dataRef.current = data;
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [queue] = useState(() => new SaveQueue(saveData, setView));
+  const refresh = useCallback(async () => {
+    try {
+      queue.accept(await loadData());
+      setReady(true);
+      setLoadError(null);
+    } catch (error) {
+      setLoadError(String(error));
+    }
+  }, [queue]);
+  const update = useCallback((edit: Edit) => queue.enqueue(edit), [queue]);
 
   useEffect(() => {
-    loadData().then((loaded) => {
-      setData(loaded);
-      setReady(true);
-    });
-  }, []);
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    onEvent("memo://data-changed", () => { void refresh(); }).then((stop) => {
+      if (disposed) stop();
+      else {
+        unlisten = stop;
+        void refresh();
+      }
+    }).catch((error) => { if (!disposed) setLoadError(String(error)); });
+    return () => { disposed = true; unlisten?.(); };
+  }, [refresh]);
 
-  const update = useCallback((fn: (d: AppData) => AppData) => {
-    setData((prev) => {
-      const next = fn(prev);
-      // Persist asynchronously; avoid blocking the animation frame.
-      void saveData(next);
-      return next;
-    });
-  }, []);
-
-  return { data, setData, update, ready, dataRef };
+  return { ...view, ready, loadError, refresh, update, retrySave: () => queue.retry() };
 }
 
 export default function App() {
-  const { data, setData, update, ready } = usePersistentData();
+  const { data, update, ready, pending, error, loadError, refresh, retrySave } = usePersistentData();
+  const [actionError, setActionError] = useState<string | null>(null);
   const [showHistory, setShowHistory] = useState(false);
   const [showSettings, setShowSettings] = useState(false);
-  const [pinned, setPinned] = useState(!data.settings.desktopEmbedded);
+  const pinned = !data.settings.desktopEmbedded;
   // Refreshed every 30s so time-range "ongoing / overdue" colours stay current.
   const [now, setNow] = useState(() => Date.now());
 
@@ -78,46 +86,24 @@ export default function App() {
   }, [data.settings.opacity]);
 
   useEffect(() => {
-    setPinned(!data.settings.desktopEmbedded);
-  }, [data.settings.desktopEmbedded]);
-
-  // Listen for backend events.
-  useEffect(() => {
+    let disposed = false;
     const unlisteners: Array<() => void> = [];
-    onEvent("memo://focus-input", () => window.dispatchEvent(new Event("memo-focus-input"))).then((u) => unlisteners.push(u));
-    onEvent("memo://open-settings", () => setShowSettings(true)).then((u) => unlisteners.push(u));
-    onEvent("memo://lock-changed", (payload) => {
-      const locked = (payload as { locked?: boolean })?.locked;
-      if (typeof locked === "boolean") update((d) => ({ ...d, settings: { ...d.settings, locked } }));
-    }).then((u) => unlisteners.push(u));
-    onEvent("memo://opacity-changed", (payload) => {
-      const opacity = (payload as { opacity?: number })?.opacity;
-      if (typeof opacity === "number") update((d) => ({ ...d, settings: { ...d.settings, opacity } }));
-    }).then((u) => unlisteners.push(u));
-    // Global shortcut detaches from the desktop layer and pins the window.
-    onEvent("memo://pin-state-changed", (payload) => {
-      const pinned = (payload as { pinned?: boolean })?.pinned;
-      if (typeof pinned === "boolean") {
-        setPinned(pinned);
-        update((d) => ({ ...d, settings: { ...d.settings, desktopEmbedded: !pinned } }));
-      }
-    }).then((u) => unlisteners.push(u));
-    return () => unlisteners.forEach((u) => u());
-  }, [update]);
+    function register(event: string, handler: (payload: unknown) => void) {
+      onEvent(event, handler).then((stop) => {
+        if (disposed) stop();
+        else unlisteners.push(stop);
+      }).catch((error) => console.error(`Could not listen to ${event}`, error));
+    }
+    register("memo://focus-input", () => window.dispatchEvent(new Event("memo-focus-input")));
+    register("memo://open-settings", () => setShowSettings(true));
+    register("memo://save-failed", (payload) => setActionError(String(payload)));
+    return () => { disposed = true; unlisteners.forEach((stop) => stop()); };
+  }, []);
 
   useEffect(() => {
     const onShow = () => setShowSettings(true);
     window.addEventListener("memo-open-settings", onShow);
     return () => window.removeEventListener("memo-open-settings", onShow);
-  }, []);
-
-  // Refresh from disk when the backend auto-archives across local midnight.
-  useEffect(() => {
-    let unlisten: (() => void) | undefined;
-    onEvent("memo://archive-updated", () => {
-      loadData().then(setData);
-    }).then((u) => { unlisten = u; });
-    return () => unlisten?.();
   }, []);
 
   const mapTodo = useCallback((id: string, fn: (t: Todo) => Todo) => {
@@ -128,10 +114,11 @@ export default function App() {
   }, [update]);
 
   function addTodo(text: string) {
+    const todo = createTodo(text, 0);
     update((d) => {
+      if (d.todos.some((t) => t.id === todo.id) || d.history.some((t) => t.id === todo.id)) return d;
       const minPos = d.todos.length ? Math.min(...d.todos.map((t) => t.position)) : 0;
-      const todo = createTodo(text, minPos - 1);
-      return { ...d, todos: [...d.todos, todo] };
+      return { ...d, todos: [...d.todos, { ...todo, position: minPos - 1 }] };
     });
   }
 
@@ -160,7 +147,7 @@ export default function App() {
       const list = sortTodos(d.todos);
       const from = list.findIndex((t) => t.id === dragId);
       const to = list.findIndex((t) => t.id === targetId);
-      if (from < 0 || to < 0) return d;
+      if (from < 0 || to < 0 || from === to) return d;
       const [moved] = list.splice(from, 1);
       list.splice(to, 0, moved);
       const reindexed = list.map((t, i) => ({ ...t, position: i }));
@@ -182,23 +169,27 @@ export default function App() {
     update((d) => ({ ...d, settings: { ...d.settings, ...patch } }));
   }
 
-  async function togglePin() {
-    const embedded = await togglePinMode();
-    setPinned(!embedded);
-    patchSettings({ desktopEmbedded: embedded });
+  async function runWindowAction(action: () => Promise<void>) {
+    setActionError(null);
+    try {
+      await action();
+      await refresh();
+    } catch (error) {
+      setActionError(String(error));
+    }
   }
 
-  async function toggleLock() {
-    const locked = await invokeToggleLock();
-    patchSettings({ locked });
-  }
+  const togglePin = () => runWindowAction(togglePinMode);
+  const toggleLock = () => runWindowAction(invokeToggleLock);
 
   async function hideWindow() {
     await getCurrentWindow().hide();
   }
 
   if (!ready) {
-    return <div className="app-shell loading">正在加载…</div>;
+    return <div className="app-shell loading">{loadError ? (
+      <div role="alert">加载失败：{loadError} <button className="small-btn" onClick={refresh}>重试</button></div>
+    ) : "正在加载…"}</div>;
   }
 
   return (
@@ -217,16 +208,30 @@ export default function App() {
       <TodoList
         todos={sorted}
         now={now}
-        onToggle={(id) => mapTodo(id, (t) => ({ ...t, completed: !t.completed, completedAt: !t.completed ? Date.now() : null }))}
-        onStar={(id) => mapTodo(id, (t) => ({ ...t, starred: !t.starred }))}
+        onToggle={(id) => {
+          const completed = !data.todos.find((t) => t.id === id)?.completed;
+          const completedAt = completed ? Date.now() : null;
+          mapTodo(id, (t) => ({ ...t, completed, completedAt }));
+        }}
+        onStar={(id) => {
+          const starred = !data.todos.find((t) => t.id === id)?.starred;
+          mapTodo(id, (t) => ({ ...t, starred }));
+        }}
         onDelete={(id) => update((d) => ({ ...d, todos: d.todos.filter((t) => t.id !== id) }))}
         onEditText={(id, text) => mapTodo(id, (t) => ({ ...t, text }))}
         onSetTimeRange={setTimeRange}
         onReorder={reorder}
       />
+      {error && <div role="alert">
+        更改尚未保存：{error} <button className="small-btn" onClick={retrySave}>重试保存</button>
+      </div>}
+      {loadError && <div role="alert">
+        刷新失败：{loadError} <button className="small-btn" onClick={refresh}>重试刷新</button>
+      </div>}
+      {actionError && <div role="alert">窗口设置未保存：{actionError}</div>}
       <footer className="app-footer">
         <span>{data.todos.filter((t) => !t.completed).length} 项待办</span>
-        <span>共 {data.todos.length} 项</span>
+        <span>{pending > 0 && !error ? "正在保存… · " : ""}共 {data.todos.length} 项</span>
       </footer>
 
       {showHistory && (
@@ -244,6 +249,7 @@ export default function App() {
           onChange={patchSettings}
           onClose={() => setShowSettings(false)}
           onToggleLock={toggleLock}
+          onTogglePin={togglePin}
         />
       )}
     </div>
